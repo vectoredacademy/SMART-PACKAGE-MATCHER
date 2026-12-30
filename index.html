@@ -404,6 +404,7 @@
         <button type="submit" class="w-full bg-brand-gold hover:bg-brand-goldHover text-brand-navyDark font-black py-3.5 rounded-xl text-xs sm:text-sm transition min-h-[44px]">
           Unlock Admin Portal CMS
         </button>
+        <p id="matcherLoginStatus" role="status" aria-live="polite" class="text-xs text-slate-300 leading-relaxed"></p>
       </form>
     </div>
   </div>
@@ -565,7 +566,8 @@
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2"><label class="text-xs">Heading (EN)<input id="cmsCostHeadingEN" required class="w-full bg-brand-navyDark border border-brand-borderDark rounded-lg p-2"></label><label class="text-xs">Heading (FIL)<input id="cmsCostHeadingFIL" required class="w-full bg-brand-navyDark border border-brand-borderDark rounded-lg p-2"></label></div>
           <div id="cmsCostRows" class="space-y-2"></div>
           <button type="button" onclick="addCostRow()" class="rounded-lg bg-brand-gold text-brand-navyDark font-bold px-3 py-2 text-xs">+ Add expense</button>
-          <p class="text-xs text-slate-400">Only enabled rows contribute to the total. Avoid counting tuition twice.</p>
+          <button type="button" onclick="restoreStandardExtras()" class="text-xs text-brand-gold underline">Restore other expenses category</button>
+          <p class="text-xs text-slate-400">Only enabled rows contribute. Disable overlapping costs (e.g. retake tuition already included in semester tuition); count only incremental fare, food and materials.</p>
         </section>
         <!-- QUESTIONS & OPTIONS EDITORS (EN & FIL) -->
         <div class="space-y-4">
@@ -789,9 +791,9 @@
       if (m) { m.classList.add('hidden'); m.classList.remove('flex'); }
     }
 
-    function openAdminAuthModal() { showModal('adminAuthModal'); }
+    function openAdminAuthModal() { if(matcherToken){showToast('Admin session already active.');return;} $('matcherLoginStatus').textContent='Use the existing Central Lead Acquisition admin password.';showModal('adminAuthModal'); }
     function closeAdminAuthModal() { closeModal('adminAuthModal'); }
-    function openManageMatcherModal() { if(!matcherToken||matcherBusy)return; populateMatcherCMSModal(); showModal('manageMatcherModal'); }
+    function openManageMatcherModal() { if(!matcherToken||matcherBusy)return; if(!cloudReady){showToast('Settings unavailable. Check the Matcher sheet and reload; no changes were written.',true);return;} populateMatcherCMSModal(); showModal('manageMatcherModal'); }
     function closeManageMatcherModal() { closeModal('manageMatcherModal'); }
 
     // Inline Text Editing Engine
@@ -1070,13 +1072,18 @@
     }
 
     let matcherToken='', matcherRevision='', cloudReady=false, matcherBusy=false, expiryTimer, initialCloudRead;
+    const MATCHER_API_VERSION='2.1.1';
     const copy=v=>JSON.parse(JSON.stringify(v));
     const esc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const money=n=>new Intl.NumberFormat('en-PH',{style:'currency',currency:'PHP',maximumFractionDigits:2,minimumFractionDigits:0}).format(n);
     let portalText=Object.fromEntries(['en','fil'].map(l=>[l,{txtBadge:UI_I18N[l].badge,txtTitle:UI_I18N[l].title,txtSubheadline:UI_I18N[l].subheadline}]));
-    let costConfig={enabled:true,heading:{en:'The potential cost of inaction',fil:'Posibleng gastos kapag naantala ang pag-aaral'},items:[
+    const standardExtras=[
+      {enabled:true,label:{en:'Other expenses (allowance, transportation, tutoring, etc.)',fil:'Iba pang gastos (baon, pamasahe, tutoring, atbp.)'},qty:1,unit:5000}
+    ];
+    let costConfig={schemaVersion:2,enabled:true,heading:{en:'The potential cost of inaction',fil:'Posibleng gastos kapag naantala ang pag-aaral'},items:[
       {enabled:true,label:{en:'One additional semester of tuition',fil:'Isang karagdagang semester ng tuition'},qty:1,unit:50000},
-      {enabled:true,label:{en:'Retaking course units',fil:'Pag-ulit ng course units'},qty:4,unit:4000}
+      {enabled:true,label:{en:'Retaking course units',fil:'Pag-ulit ng course units'},qty:4,unit:4000},
+      ...copy(standardExtras)
     ]};
     const $=id=>document.getElementById(id);
     function captureInlineText(){PORTAL_TEXT_IDS.forEach(id=>portalText[currentLang][id]=$(id).textContent.trim());}
@@ -1088,30 +1095,55 @@
       if(id)recommendedPackageResult=matcherPackages[id];
       const token=matcherToken;matcherToken='';setLanguage(currentLang);matcherToken=token;warmImages();
     }
-    async function api(action, fields={}){
-      const r=await fetch(APP_SCRIPT_URL,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({action,...fields}),cache:'no-store'});
-      const d=await r.json();
-      if(!r.ok||d.status!=='success'){if(d.code==='UNAUTHORIZED')clearSession();throw Error(d.message||'Cloud request failed');}return d.data;
-    }
-    async function fetchCloudCMSState(required=false){
+    async function requestMatcher(action, fields=null, timeout=60000){
+      const ctrl=new AbortController(), timer=setTimeout(()=>ctrl.abort(),timeout);
       try{
-        const r=await fetch(APP_SCRIPT_URL+'?action=getPackageMatcherConfig&_='+Date.now(),{cache:'no-store'}),d=await r.json();
-        if(!r.ok||d.status!=='success'||!d.data||typeof d.data.revision!=='string')throw Error(d.message||'Matcher route unavailable.');
-        matcherRevision=d.data.revision;applyConfig(d.data.config);cloudReady=true;
-        $('matcherSyncStatus').textContent=d.data.config?'Cloud Sync: Active':'Cloud Connected · default settings';
-      }catch(e){cloudReady=false;$('matcherSyncStatus').textContent='Cloud unavailable · built-in defaults on initial load';if(required)throw e;warmImages();}
+        const url=fields===null?APP_SCRIPT_URL+'?action='+encodeURIComponent(action)+'&_='+Date.now():APP_SCRIPT_URL;
+        const options=fields===null?{signal:ctrl.signal}:{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({action,...fields}),signal:ctrl.signal};
+        let r;try{r=await fetch(url,options);}catch(e){throw Error(e.name==='AbortError'?'Request timed out. Check your connection and Apps Script Executions.':'Cannot reach Apps Script. Check deployment access (Anyone), network, and Web App URL.');}
+        let d;try{d=await r.json();}catch(e){throw Error('Apps Script returned a non-JSON page. Check Web App access and deployment settings.');}
+        if(!r.ok||d.status!=='success'){
+          if(d.code==='UNAUTHORIZED')clearSession();
+          if(d.code==='UNSUPPORTED_ACTION')throw Error('Outdated Lead Acquisition deployment: Matcher route is missing. Deploy the corrected Code.gs as a NEW VERSION of the existing web app.');
+          throw Error((d.code?d.code+': ':'')+(d.message||'Cloud request failed'));
+        }
+        return d.data;
+      }finally{clearTimeout(timer);}
+    }
+    function api(action,fields={}){return requestMatcher(action,fields);}
+    async function checkMatcherDeployment(){
+      const d=await requestMatcher('packageMatcherHealth',null,15000);
+      if(d?.matcherVersion!==MATCHER_API_VERSION)throw Error('Matcher backend version mismatch. Redeploy the corrected Code.gs on the existing web app.');
+    }
+    function applyCloudState(state){
+      if(!state||typeof state.revision!=='string'||!Object.prototype.hasOwnProperty.call(state,'config'))throw Error('Invalid Matcher config response.');
+      applyConfig(state.config);matcherRevision=state.revision;cloudReady=true;
+      $('matcherSyncStatus').textContent=state.config?'Cloud Sync: Active':'Cloud Connected · default settings';
+    }
+    async function fetchCloudCMSState(){
+      try{applyCloudState(await requestMatcher('getPackageMatcherConfig',null,15000));}
+      catch(e){cloudReady=false;$('matcherSyncStatus').textContent=e.message;warmImages();}
     }
     async function handleAdminLoginSubmit(e){
       e.preventDefault();if(matcherBusy)return;
-      const password=$('adminPassInput').value;$('adminPassInput').value='';
-      const btn=e.currentTarget.querySelector('button[type=submit]');matcherBusy=true;btn.disabled=true;
+      const password=$('adminPassInput').value;
+      const btn=e.currentTarget.querySelector('button[type=submit]'),status=$('matcherLoginStatus');
+      matcherBusy=true;btn.disabled=true;status.textContent='Checking deployed Matcher API…';
       try{
-        const d=await api('packageMatcherLogin',{password});if(!d?.token)throw Error('Missing session');
-        matcherToken=d.token;await initialCloudRead;await fetchCloudCMSState(true);
-        isAdminLoggedIn=true;document.body.classList.add('admin-mode-active');$('adminToolbar').classList.remove('hidden');enableInlineTextEditing(true);closeAdminAuthModal();
+        // Do not send credentials to an outdated deployment.
+        await initialCloudRead;await checkMatcherDeployment();
+        status.textContent='Verifying central admin password…';
+        const d=await api('packageMatcherLogin',{password});
+        if(!d?.token||d.matcherVersion!==MATCHER_API_VERSION||!Number.isFinite(d.expiresInMinutes)||d.expiresInMinutes<=0)throw Error('Invalid session response. Check the deployed backend version.');
+        $('adminPassInput').value='';matcherToken=d.token;cloudReady=false;
+        let warning=d.configError||'';
+        if(!warning){try{applyCloudState(d.state);}catch(err){warning=err.message;}}
+        isAdminLoggedIn=true;document.body.classList.add('admin-mode-active');$('adminToolbar').classList.remove('hidden');enableInlineTextEditing(cloudReady);closeAdminAuthModal();
         clearTimeout(expiryTimer);expiryTimer=setTimeout(()=>{clearSession();showToast('Session expired. Sign in again.',true);},d.expiresInMinutes*60000);
-        showToast('Admin access verified by server.');
-      }catch(e){clearSession();showToast(e.message,true);}finally{matcherBusy=false;btn.disabled=false;}
+        if(warning){$('matcherSyncStatus').textContent='Authenticated · settings unavailable: '+warning;showToast('Signed in, but settings are unavailable. Saving disabled.',true);}
+        else showToast('Admin access verified by server.');
+        status.textContent='';
+      }catch(e){clearSession();status.textContent=e.message;showToast(e.message,true);}finally{matcherBusy=false;btn.disabled=false;}
     }
     function clearSession(){
       matcherToken='';isAdminLoggedIn=false;clearTimeout(expiryTimer);document.body.classList.remove('admin-mode-active');$('adminToolbar').classList.add('hidden');enableInlineTextEditing(false);closeManageMatcherModal();
@@ -1122,7 +1154,7 @@
       fetchCloudCMSState();
     }
     async function persist(config){
-      if(!matcherToken||!cloudReady||matcherBusy)return false;matcherBusy=true;
+      if(!matcherToken||matcherBusy)return false;if(!cloudReady){showToast('Cloud settings unavailable; nothing was saved.',true);return false;}matcherBusy=true;
       try{const d=await api('savePackageMatcherConfig',{authToken:matcherToken,revision:matcherRevision,config});matcherRevision=d.revision;applyConfig(d.config);$('matcherSyncStatus').textContent='Cloud Sync: Active';showToast('Matcher settings saved to Google Sheets.');return true;}
       catch(e){showToast(e.message,true);return false;}finally{matcherBusy=false;}
     }
@@ -1134,7 +1166,7 @@
       $('investmentHeading').textContent=fil?'Inirerekomendang tutoring package':'Your recommended tutoring investment';
       let total=0;$('costRows').innerHTML=c.items.filter(r=>r.enabled).map(r=>{total+=r.qty*r.unit;return '<div class="flex justify-between gap-3 items-center py-3"><div class="text-sm">'+esc(r.label[currentLang])+'<div class="text-xs text-slate-400">'+r.qty+' × '+money(r.unit)+'</div></div><b class="whitespace-nowrap">'+money(r.qty*r.unit)+'</b></div>';}).join('');
       $('costTotal').textContent=money(total);
-      $('costNote').textContent=fil?'Halimbawa lamang kung magkahiwalay ang mga gastusin. Iba-iba ang aktuwal na tuition; hindi ito bill, diskwento o garantisadong matitipid.':'Illustrative scenario assuming separate, non-overlapping expenses. Actual tuition varies. This is not a bill, discount, or guaranteed saving.';
+      $('costNote').textContent=fil?'Halimbawa lamang: isama ang retake fee kung hindi pa kasama sa tuition ng dagdag na semester. Isama ang pamasahe, pagkain at kagamitan kung dagdag na gastos lamang. Iba-iba ang aktuwal na gastos; walang garantisadong matitipid o resulta.':'Illustrative estimate only: count retake fees separately only if not already included in the additional semester tuition. Count fare, food and materials only when they are extra costs. Actual expenses vary; no savings or academic outcome is guaranteed.';
     }
     const fallbacks={foundations:'https://i.postimg.cc/XqbQN3gt/foundations-package-1200x750.png',mastery:'https://i.postimg.cc/vBWtNkdh/mastery-package-1200x750.png'};
     const warmed=new Map();
@@ -1154,6 +1186,7 @@
     const inputClass='w-full bg-brand-navy border border-brand-borderDark rounded-lg p-2 text-white';
     function costField(label,k,v,attrs=''){return '<label class="text-xs">'+label+'<input required data-k="'+k+'" value="'+esc(v)+'" '+attrs+' class="'+inputClass+'"></label>';}
     function renderCostEditor(){$('cmsCostRows').innerHTML=editRows.map((r,i)=>'<div class="bg-brand-navyDark border border-brand-borderDark rounded-xl p-3 space-y-2"><div class="flex items-center gap-2 flex-wrap"><label class="text-xs"><input type="checkbox" data-k="enabled" '+(r.enabled?'checked':'')+'> Enabled</label><button type="button" onclick="moveCostRow('+i+',-1)" class="border px-2 rounded" aria-label="Move up">↑</button><button type="button" onclick="moveCostRow('+i+',1)" class="border px-2 rounded" aria-label="Move down">↓</button><button type="button" onclick="removeCostRow('+i+')" class="text-red-400 text-xs ml-auto">Remove</button></div><div class="grid grid-cols-1 sm:grid-cols-2 gap-2">'+costField('Expense EN','en',r.label.en,'maxlength="150"')+costField('Expense FIL','fil',r.label.fil,'maxlength="150"')+costField('Quantity','qty',r.qty,'type="number" min="0" max="1000" step="0.01"')+costField('Unit cost (₱)','unit',r.unit,'type="number" min="0" max="10000000" step="0.01"')+'</div></div>').join('');}
+    function restoreStandardExtras(){editRows=readCostRows();let n=0;for(const r of standardExtras){if(editRows.length>=12)break;if(editRows.some(x=>['Transportation / fare','Food and allowance','Learning materials and miscellaneous expenses'].includes(x.label.en))){showToast('Existing expense rows found. Remove overlapping rows before adding the combined category.',true);return;}if(!editRows.some(x=>x.label.en.trim().toLowerCase()===r.label.en.toLowerCase()||x.label.fil.trim().toLowerCase()===r.label.fil.toLowerCase())){editRows.push(copy(r));n++;}}renderCostEditor();showToast(n?'Added '+n+' missing standard expenses. Review for overlap before saving.':'No missing standard rows added (or 12-row limit reached).');}
     function addCostRow(){editRows=readCostRows();if(editRows.length>=12){showToast('Maximum 12 expenses.',true);return;}editRows.push({enabled:true,label:{en:'Additional expense',fil:'Karagdagang gastos'},qty:1,unit:0});renderCostEditor();}
     function moveCostRow(i,d){editRows=readCostRows();if(i+d>=0&&i+d<editRows.length){[editRows[i],editRows[i+d]]=[editRows[i+d],editRows[i]];renderCostEditor();}}
     function removeCostRow(i){editRows=readCostRows();editRows.splice(i,1);renderCostEditor();}
@@ -1169,7 +1202,7 @@
       e.preventDefault();if(!matcherToken||matcherBusy)return;captureInlineText();const c=currentConfig(),val=id=>$(id).value.trim();
       c.gatewayBaseUrl=val('cmsGatewayUrl');Object.keys(prefixes).forEach(k=>{const p=c.matcherPackages[k],get=x=>val('cms'+prefixes[k]+x);p.title={en:get('TitleEN'),fil:get('TitleFIL')};p.desc={en:get('DescEN'),fil:get('DescFIL')};p.priceOnline=get('OnlinePrice');p.priceF2F=get('F2FPrice');p.image=get('Img');p.hoursOnline=get('HoursOnline');p.hoursF2F=get('HoursF2F');});
       c.matcherQuestions.forEach((q,i)=>{q.text={en:val('qEN'+i),fil:val('qFIL'+i)};q.options.forEach((o,j)=>o.label={en:val('oEN'+i+'_'+j),fil:val('oFIL'+i+'_'+j)});});
-      c.cost={enabled:$('cmsCostEnabled').checked,heading:{en:val('cmsCostHeadingEN'),fil:val('cmsCostHeadingFIL')},items:readCostRows()};
+      c.cost={schemaVersion:2,enabled:$('cmsCostEnabled').checked,heading:{en:val('cmsCostHeadingEN'),fil:val('cmsCostHeadingFIL')},items:readCostRows()};
       const b=e.currentTarget.querySelector('button[type=submit]');b.disabled=true;try{if(await persist(c))closeManageMatcherModal();}finally{b.disabled=false;}
     }
     document.addEventListener('DOMContentLoaded',()=>{
